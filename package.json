@@ -1,0 +1,26 @@
+{
+  "name": "myeng",
+  "version": "2.0.0",
+  "description": "MYENG — Rotating Equipment Intelligence (Azure App Service)",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "server/index.js",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node scripts/verify.js"
+  },
+  "dependencies": {
+    "@azure/storage-blob": "^12.26.0",
+    "compression": "^1.8.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.1.0",
+    "multer": "^2.5.0",
+    "pdf-parse": "^1.1.1",
+    "pg": "^8.14.1"
+  }
+}

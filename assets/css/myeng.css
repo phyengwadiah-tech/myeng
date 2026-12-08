@@ -257,7 +257,7 @@ select option { background: var(--carbon); color: var(--stone); }
 .parser__head-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .parser textarea { width: 100%; min-height: 320px; resize: vertical; background: var(--ink); border: 1px solid var(--hair-d); padding: 14px; font-size: 12px; line-height: 1.6; color: var(--stone); border-radius: 0; }
 .parser textarea:focus { outline: none; border-color: var(--verm); }
-.seg { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--hair-d); margin-bottom: 16px; }
+.seg { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--hair-d); margin-bottom: 16px; }
 .seg label { position: relative; }
 .seg input { position: absolute; opacity: 0; inset: 0; cursor: pointer; }
 .seg span { display: block; text-align: center; font-size: 12.5px; padding: 10px 6px; color: var(--muted-d); border-right: 1px solid var(--hair-d); transition: background-color .25s var(--ease), color .25s var(--ease); }

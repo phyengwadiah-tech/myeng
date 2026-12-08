@@ -55,11 +55,18 @@
   var state = clone(SAMPLE);
 
   /* ================================================================
-     Workspace: multiple bid packages, persisted with localStorage only
+     Workspace: multiple bid packages, persisted with localStorage
+     + Azure PostgreSQL sync when connected
      ================================================================ */
   var STORE_KEY = 'myeng.workspace.v1';
   var ws = { active: null, projects: [] };
   var storageOk = true;
+  var cloudCfg = {
+    database: { configured: false, connected: false, mode: 'local' },
+    storage: { configured: false, ready: false, container: 'uploads' },
+    ai: { configured: false, models: { fast: 'DeepSeek-V4.1-Flash-1017', pro: 'Kimi-K3.1-Pro' } }
+  };
+  var lastUpload = null;
   function uid() { return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function fromTemplate(key, name) {
     var t = TEMPLATES[key];
@@ -83,6 +90,88 @@
   function storeWrite() {
     try { window.localStorage.setItem(STORE_KEY, JSON.stringify(ws)); storageOk = true; return true; }
     catch (e) { storageOk = false; return false; }
+  }
+  function buildTbeSummary() {
+    if (!result || !result.bids) return null;
+    var rec = result.rec != null ? result.bids[result.rec] : null;
+    return {
+      recommendedBid: rec ? (rec.vendor + (rec.model ? ' ' + rec.model : '')) : null,
+      recommendedTco: rec ? Math.round(rec.tco) : null,
+      savingsVsCheapest: result.savingsVsCheapest != null ? Math.round(result.savingsVsCheapest) : null,
+      updatedAt: new Date().toISOString()
+    };
+  }
+  function syncProjectToCloud(p) {
+    if (!p || !cloudCfg.database.connected) return;
+    fetch('/api/projects/' + encodeURIComponent(p.id), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: p.name,
+        template: p.template || null,
+        state: p.state,
+        tbeSummary: buildTbeSummary()
+      })
+    }).catch(function () { /* keep localStorage as source of truth on transient network errors */ });
+  }
+  function deleteProjectFromCloud(id) {
+    if (!id || !cloudCfg.database.connected) return;
+    fetch('/api/projects/' + encodeURIComponent(id), { method: 'DELETE' }).catch(function () {});
+  }
+  function initCloudBackend() {
+    fetch('/api/config').then(function (r) { return r.ok ? r.json() : null; }).then(function (cfg) {
+      if (!cfg) return;
+      cloudCfg = cfg;
+      // Update project menu indicator when PostgreSQL is connected
+      if (cfg.database && cfg.database.connected) {
+        var ph = $('#projHeading'), pn = $('#projNote');
+        if (ph) ph.textContent = 'Bid packages · synced to Azure PostgreSQL';
+        if (pn) pn.innerHTML = 'Synced to Azure PostgreSQL &amp; cached locally. <button class="linkbtn" type="button" data-pa="clear">Clear local cache</button>';
+        fetch('/api/projects').then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
+          if (!data || !Array.isArray(data.projects)) return;
+          if (!data.projects.length) {
+            // Seed current active project to PostgreSQL on first connect
+            syncProjectToCloud(currentProject());
+            return;
+          }
+          var byId = {};
+          ws.projects.forEach(function (p) { byId[p.id] = p; });
+          var changed = false;
+          data.projects.forEach(function (cp) {
+            var norm = normalise(cp);
+            if (!byId[norm.id] || (norm.updated || 0) > (byId[norm.id].updated || 0)) {
+              byId[norm.id] = norm;
+              changed = true;
+            }
+          });
+          if (changed) {
+            ws.projects = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) { return (b.updated || 0) - (a.updated || 0); });
+            if (!ws.projects.some(function (p) { return p.id === ws.active; })) ws.active = ws.projects[0].id;
+            storeWrite();
+            state = clone(currentProject().state);
+            swapIn();
+          }
+        }).catch(function () {});
+      }
+      // Update Foundry AI controls when managed Foundry endpoint is configured
+      if (cfg.ai && cfg.ai.models) {
+        var fm = $('#foundryModel');
+        if (fm && fm.options && fm.options.length >= 2) {
+          fm.options[0].textContent = cfg.ai.models.fast + ' · Fast extraction';
+          fm.options[1].textContent = cfg.ai.models.pro + ' · Flagship reasoning';
+        }
+      }
+      if (cfg.ai && cfg.ai.configured) {
+        var fRadio = $('input[name=engine][value="foundry"]');
+        if (fRadio) {
+          fRadio.checked = true;
+          fRadio.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      } else {
+        var fl = $('#foundryLine');
+        if (fl) fl.innerHTML = '<b>Microsoft Foundry AI</b> · not configured in local environment (set <code>AZURE_AI_ENDPOINT</code> &amp; <code>AZURE_AI_API_KEY</code>).';
+      }
+    }).catch(function () { /* running statically without Node backend */ });
   }
   function seedWorkspace() {
     ws = { active: null, projects: [fromTemplate('p01'), fromTemplate('p02')] };
@@ -111,12 +200,13 @@
       if (!p) return;
       p.state = clone(state); p.updated = Date.now();
       var ok = storeWrite();
-      if (el) el.textContent = ok ? 'Saved' : 'Not saved (browser storage unavailable)';
+      syncProjectToCloud(p);
+      if (el) el.textContent = ok ? (cloudCfg.database.connected ? 'Synced' : 'Saved') : 'Not saved (browser storage unavailable)';
     }, 450);
   }
   function switchProject(id, silent) {
     var p = currentProject();
-    if (p) { p.state = clone(state); p.updated = Date.now(); }
+    if (p) { p.state = clone(state); p.updated = Date.now(); syncProjectToCloud(p); }
     ws.active = id;
     storeWrite();
     state = clone(currentProject().state);
@@ -131,7 +221,7 @@
   }
   function openTemplateProject(key) {
     var found = ws.projects.filter(function (p) { return p.template === key && p.name === TEMPLATES[key].name; })[0];
-    if (!found) { found = fromTemplate(key); ws.projects.unshift(found); }
+    if (!found) { found = fromTemplate(key); ws.projects.unshift(found); syncProjectToCloud(found); }
     switchProject(found.id, true);
   }
   function fmtDate(t) {
@@ -159,7 +249,7 @@
   function restoreLabels() {
     var d = $('[data-pa="delete"]'), c = $('[data-pa="clear"]');
     if (d) d.textContent = 'Delete';
-    if (c) c.textContent = 'Clear local data';
+    if (c) c.textContent = cloudCfg.database.connected ? 'Clear local cache' : 'Clear local data';
   }
   function bindProjects() {
     renderProjects();
@@ -177,7 +267,7 @@
       var v = $('#projRename').value.trim();
       if (!v) { $('#projRename').classList.add('is-invalid'); return; }
       currentProject().name = v; currentProject().updated = Date.now();
-      storeWrite(); renderProjects(); setMenu(false); toast('Renamed to ' + v + '.');
+      storeWrite(); syncProjectToCloud(currentProject()); renderProjects(); setMenu(false); toast('Renamed to ' + v + '.');
     }
     $('#projMenu').addEventListener('click', function (e) {
       var b = e.target.closest('[data-pa]'); if (!b) return;
@@ -188,17 +278,18 @@
         p.state = clone(state);
         var c = { id: uid(), name: p.name.replace(/( \(copy\))*$/, '') + ' (copy)', template: null, updated: Date.now(), state: clone(state) };
         ws.projects.splice(ws.projects.indexOf(p) + 1, 0, c);
+        syncProjectToCloud(c);
         setMenu(false); switchProject(c.id);
       }
-      if (a === 'new') { var n = fromTemplate(b.getAttribute('data-t')); ws.projects.push(n); setMenu(false); switchProject(n.id); }
+      if (a === 'new') { var n = fromTemplate(b.getAttribute('data-t')); ws.projects.push(n); syncProjectToCloud(n); setMenu(false); switchProject(n.id); }
       if (a === 'delete') {
         if (ws.projects.length < 2) { toast('Keep at least one bid package.'); return; }
         if (armed !== 'delete') { armed = 'delete'; b.textContent = 'Confirm delete'; b.classList.add('is-armed'); return; }
-        var idx = ws.projects.indexOf(p), gone = p.name;
+        var idx = ws.projects.indexOf(p), gone = p.name, goneId = p.id;
         ws.projects.splice(idx, 1);
         ws.active = ws.projects[Math.max(0, idx - 1)].id;
         state = clone(currentProject().state);
-        storeWrite(); setMenu(false); swapIn();
+        storeWrite(); deleteProjectFromCloud(goneId); setMenu(false); swapIn();
         toast('Deleted ' + gone + '.');
       }
       if (a === 'clear') {
@@ -212,6 +303,8 @@
     $('#btnResetTpl').addEventListener('click', function () {
       var p = currentProject(); if (!p.template || !TEMPLATES[p.template]) return;
       state = clone(TEMPLATES[p.template].state);
+      p.state = clone(state); p.updated = Date.now();
+      storeWrite(); syncProjectToCloud(p);
       swapIn();
       toast('Reset ' + p.name + ' to its template values.');
     });
@@ -1909,10 +2002,40 @@
     });
   }
 
+  function openAiTbeReview() {
+    var p = currentProject();
+    var body =
+      '<div class="rep">' +
+      '<p class="rep__meta mono">Microsoft Foundry AI · Flagship reasoning (' + esc(cloudCfg.ai.models.pro) + ') · ' + esc(p ? p.name : state.project.tag) + '</p>' +
+      '<p id="aiRevStatus" class="mono">Analysing TBE matrix, API 610 deviations, and 10-year TCO…</p>' +
+      '<div id="aiRevOut" style="white-space:pre-wrap;line-height:1.65;margin-top:12px;"></div>' +
+      '</div>';
+    openModal('AI TBE Engineering Review', body, [
+      { label: 'Copy review', run: function () { var el = $('#aiRevOut'); if (el && el.textContent) copyText(el.textContent); } }
+    ]);
+    fetch('/api/ai/tbe-assist', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tier: 'pro',
+        project: { id: p ? p.id : null, name: p ? p.name : state.project.tag, state: state },
+        evaluation: result
+      })
+    }).then(handleHttp).then(function (j) {
+      var st = $('#aiRevStatus'), out = $('#aiRevOut');
+      if (st) st.textContent = 'Completed via ' + j.model + ' · Review by a qualified engineer before award.';
+      if (out) out.textContent = j.analysis || '';
+    }).catch(function (err) {
+      var st = $('#aiRevStatus');
+      if (st) st.textContent = (err && err.message ? err.message : String(err));
+    });
+  }
+
   function bindDeliverables() {
     $('#btnCsv').addEventListener('click', csv);
     $('#btnXlsx').addEventListener('click', exportXlsx);
     $('#btnRfi').addEventListener('click', function () { openRfi(); });
+    if ($('#btnAiReview')) $('#btnAiReview').addEventListener('click', openAiTbeReview);
     $('#btnAward').addEventListener('click', function () {
       previewReport('Award Recommendation Report', awardInner(), [
         { label: 'Print / Save PDF', cls: 'btn--ink', run: function () { printDoc('Award Recommendation ' + state.project.tag, awardInner()); } },
@@ -2161,6 +2284,31 @@
     $('#btnPasteToggle span').textContent = open ? 'Hide raw text' : 'Or paste raw text';
     $('#btnClearQuote').hidden = !$('#quoteText').value;
   }
+  function callFoundry(text) {
+    var tier = ($('#foundryModel') && $('#foundryModel').value === 'pro') ? 'pro' : 'fast';
+    var p = currentProject();
+    var payload = {
+      text: text,
+      tier: tier,
+      projectId: p ? p.id : null
+    };
+    if (lastUpload) {
+      payload.filename = lastUpload.filename;
+      payload.blobName = lastUpload.blobName;
+      payload.blobUrl = lastUpload.url;
+      payload.contentType = lastUpload.contentType;
+      payload.fileSize = lastUpload.size;
+    }
+    return fetch('/api/ai/parse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(handleHttp).then(function (j) {
+      if (!j || !j.extracted) throw new Error('Empty extraction response from Microsoft Foundry.');
+      return fromModel(j.extracted, 'Foundry · ' + (j.model || tier));
+    });
+  }
+
   function bindParser() {
     renderParse(null);
     var engine = function () { return ($('input[name=engine]:checked') || {}).value || 'local'; };
@@ -2168,8 +2316,8 @@
       var e = engine();
       $$('.engine-cfg').forEach(function (c) { c.hidden = c.getAttribute('data-engine') !== e; });
       $$('.info li[data-for]').forEach(function (li) { li.hidden = li.getAttribute('data-for').split(' ').indexOf(e) < 0; });
-      $('#btnForgetKeys').hidden = e === 'local';
-      $('#infoSum').textContent = e === 'local' ? 'What the local parser reads' : 'Privacy & API details';
+      $('#btnForgetKeys').hidden = e === 'local' || e === 'foundry';
+      $('#infoSum').textContent = e === 'local' ? 'What the local parser reads' : (e === 'foundry' ? 'Microsoft Foundry AI details' : 'Privacy & API details');
     }
     syncEngineInfo();
     $$('input[name=engine]').forEach(function (r) {
@@ -2190,8 +2338,8 @@
       keys.azure = ''; $('#azKey').value = '';
     });
     bindUpload();
-    $('#btnSampleQuote').addEventListener('click', function () { $('#quoteText').value = SAMPLE_QUOTE; showPaste(true); setStatus('Sample quotation inserted (fictional vendor). Run the parser.'); });
-    $('#btnClearQuote').addEventListener('click', function () { $('#quoteText').value = ''; parsed = null; renderParse(null); $('#btnInsert').disabled = true; showPaste(false); setStatus('Cleared.'); });
+    $('#btnSampleQuote').addEventListener('click', function () { lastUpload = null; $('#quoteText').value = SAMPLE_QUOTE; showPaste(true); setStatus('Sample quotation inserted (fictional vendor). Run the parser.'); });
+    $('#btnClearQuote').addEventListener('click', function () { lastUpload = null; $('#quoteText').value = ''; parsed = null; renderParse(null); $('#btnInsert').disabled = true; showPaste(false); setStatus('Cleared.'); });
     $('#btnPasteToggle').addEventListener('click', function () { var open = $('#pasteWrap').hidden; showPaste(open); if (open) $('#quoteText').focus(); });
     $('#quoteText').addEventListener('input', function () { $('#btnClearQuote').hidden = !this.value; });
     $('#btnForgetKeys').addEventListener('click', function () {
@@ -2215,12 +2363,14 @@
         return;
       }
       btn.disabled = true;
-      setStatus('Sending text to ' + (eng === 'azure' ? 'Azure' : 'Gemini') + ' from your browser…');
-      (eng === 'azure' ? callAzure(text) : callGemini(text)).then(function (p) {
+      var label = eng === 'foundry' ? 'Microsoft Foundry AI' : (eng === 'azure' ? 'Azure' : 'Gemini');
+      setStatus('Sending text to ' + label + (eng === 'foundry' ? '…' : ' from your browser…'));
+      var req = eng === 'foundry' ? callFoundry(text) : (eng === 'azure' ? callAzure(text) : callGemini(text));
+      req.then(function (p) {
         parsed = p;
         renderParse(p, local);
         var n = Object.keys(p).filter(function (k) { return k[0] !== '_'; }).length;
-        setStatus((eng === 'azure' ? 'Azure' : 'Gemini') + ': ' + n + ' of ' + FIELDS.length + ' fields returned. Cross-checked against the local parser.');
+        setStatus(label + ': ' + n + ' of ' + FIELDS.length + ' fields returned. Cross-checked against the local parser.');
         $('#btnInsert').disabled = n === 0;
       }).catch(function (err) {
         var msg = err && err.message ? err.message : String(err);
@@ -2333,17 +2483,45 @@
   function loadQuoteFile(file) {
     if (!file) return;
     var name = file.name || 'file', ext = (name.split('.').pop() || '').toLowerCase();
-    if (['txt', 'csv'].indexOf(ext) < 0) { setStatus('Only .txt and .csv files are supported (got .' + esc(ext) + '). Export PDFs to text first.', true); return; }
-    if (file.size > 1024 * 1024) { setStatus('File is larger than 1 MB. Paste the relevant section instead.', true); return; }
-    var fr = new FileReader();
-    fr.onload = function () {
-      var t = String(fr.result || '');
-      $('#quoteText').value = ext === 'csv' ? csvToText(t) : t;
-      showPaste(true);
-      setStatus('Loaded ' + name + ' (' + num(file.size / 1024, 1) + ' KB) locally. Run the parser.');
+    if (['pdf', 'txt', 'csv'].indexOf(ext) < 0) { setStatus('Only .pdf, .txt and .csv files are supported (got .' + esc(ext) + ').', true); return; }
+    if (file.size > 15 * 1024 * 1024) { setStatus('File is larger than 15 MB.', true); return; }
+
+    var readLocally = function (note) {
+      if (ext === 'pdf') {
+        setStatus((note || 'PDF upload failed') + ' — PDF extraction requires the MYENG server.', true);
+        return;
+      }
+      var fr = new FileReader();
+      fr.onload = function () {
+        var t = String(fr.result || '');
+        lastUpload = null;
+        $('#quoteText').value = ext === 'csv' ? csvToText(t) : t;
+        showPaste(true);
+        setStatus('Loaded ' + name + ' (' + num(file.size / 1024, 1) + ' KB) locally. Run the parser.');
+      };
+      fr.onerror = function () { setStatus('Could not read ' + name + '.', true); };
+      fr.readAsText(file);
     };
-    fr.onerror = function () { setStatus('Could not read ' + name + '.', true); };
-    fr.readAsText(file);
+
+    var fd = new FormData();
+    fd.append('file', file);
+    var p = currentProject();
+    if (p && p.id) fd.append('projectId', p.id);
+
+    setStatus('Uploading ' + name + ' (' + num(file.size / 1024, 1) + ' KB)…');
+    fetch('/api/uploads', { method: 'POST', body: fd })
+      .then(handleHttp)
+      .then(function (j) {
+        lastUpload = j.upload || null;
+        $('#quoteText').value = j.extractedText || '';
+        showPaste(true);
+        var where = j.upload && j.upload.stored ? ('stored in Azure Blob (' + j.upload.container + ')') : 'extracted via server';
+        var pages = j.pageCount ? (' · ' + j.pageCount + ' page' + (j.pageCount === 1 ? '' : 's')) : '';
+        setStatus('Loaded ' + name + ' (' + num(file.size / 1024, 1) + ' KB' + pages + ') · ' + where + '. Run the parser.');
+      })
+      .catch(function (err) {
+        readLocally(err && err.message ? err.message : 'Upload unavailable');
+      });
   }
   function bindUpload() {
     var dz = $('#dropZone'), fi = $('#fileQuote');
@@ -2631,6 +2809,7 @@
     $$('.viewseg [data-view]').forEach(function (b) { b.addEventListener('click', function () { setMatrixView(b.getAttribute('data-view')); }); });
     recompute();
     syncInputs();
+    initCloudBackend();
 
     $('#modalClose').addEventListener('click', closeModal);
     $('#modal').addEventListener('click', function (e) { if (e.target === this) closeModal(); });
